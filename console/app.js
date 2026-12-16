@@ -6,7 +6,7 @@ const statuses = {
   available: "Available",
   queued: "Queued",
   claimed: "In progress",
-  applied: "Image restored",
+  applied: "Release restored",
   skipped: "Skipped",
   unknown: "Outcome uncertain",
   canceled: "Canceled",

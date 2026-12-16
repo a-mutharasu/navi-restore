@@ -1,6 +1,8 @@
 use std::env;
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -11,7 +13,16 @@ const UNKNOWN: &str = "unknown";
 struct Agent {
     hub: String,
     token: String,
-    compose: PathBuf,
+    deployment: Deployment,
+}
+
+enum Deployment {
+    Compose(Compose),
+    Hook(PathBuf),
+}
+
+struct Compose {
+    file: PathBuf,
     project: String,
     service: String,
     good_image: String,
@@ -32,7 +43,14 @@ fn slug(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
-fn image_id(value: &str) -> bool {
+fn agent_token(value: &str) -> bool {
+    (32..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+}
+
+fn release_id(value: &str) -> bool {
     value.strip_prefix("sha256:").is_some_and(|digest| {
         digest.len() == 64
             && digest
@@ -45,10 +63,6 @@ impl Agent {
     fn from_env() -> io::Result<Self> {
         let hub = required("SR_HUB")?.trim_end_matches('/').to_owned();
         let token = required("SR_AGENT_TOKEN")?;
-        let compose = PathBuf::from(required("SR_COMPOSE_FILE")?).canonicalize()?;
-        let project = required("SR_PROJECT")?;
-        let service = required("SR_SERVICE")?;
-        let good_image = required("SR_GOOD_IMAGE")?;
         let local = hub
             .strip_prefix("http://127.0.0.1:")
             .is_some_and(|port| port.parse::<u16>().is_ok());
@@ -56,64 +70,16 @@ impl Agent {
             || hub
                 .bytes()
                 .any(|byte| byte.is_ascii_control() || b" ?#@\\\"".contains(&byte))
-            || token.len() < 32
-            || !slug(&token)
-            || !slug(&project)
-            || !slug(&service)
-            || !good_image.as_bytes()[0].is_ascii_alphanumeric()
-            || !good_image
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b":@/._-".contains(&byte))
+            || !agent_token(&token)
         {
-            return Err(io::Error::other("invalid agent configuration"));
+            return Err(io::Error::other("invalid hub URL or agent token"));
         }
+        let deployment = Deployment::from_env()?;
         Ok(Self {
             hub,
             token,
-            compose,
-            project,
-            service,
-            good_image,
+            deployment,
         })
-    }
-
-    fn compose(&self) -> Command {
-        let mut command = Command::new("timeout");
-        command
-            .env_remove("SR_AGENT_TOKEN")
-            .args([
-                "--kill-after=2s",
-                "25s",
-                "docker",
-                "compose",
-                "--project-name",
-            ])
-            .arg(&self.project)
-            .arg("--file")
-            .arg(&self.compose)
-            .env("SR_IMAGE", &self.good_image)
-            .current_dir(self.compose.parent().expect("absolute Compose file"));
-        command
-    }
-
-    fn running_image(&self) -> Option<String> {
-        let container = successful(
-            self.compose()
-                .args(["ps", "--all", "-q", &self.service])
-                .output(),
-        )
-        .ok()?;
-        if !slug(&container) {
-            return None;
-        }
-        let image = docker_inspect(&["inspect", "--format", "{{.Image}}", &container]).ok()?;
-        image_id(&image).then_some(image)
-    }
-
-    fn target_image(&self) -> Option<String> {
-        let image =
-            docker_inspect(&["image", "inspect", "--format", "{{.Id}}", &self.good_image]).ok()?;
-        image_id(&image).then_some(image)
     }
 
     fn post(&self, route: &str, fields: &str) -> io::Result<String> {
@@ -149,43 +115,14 @@ impl Agent {
     }
 
     fn rollback(&self, expected: &str, target: &str) -> &'static str {
-        if self.running_image().as_deref() != Some(expected)
-            || self.target_image().as_deref() != Some(target)
+        if self.deployment.running().as_deref() != Some(expected)
+            || self.deployment.target().as_deref() != Some(target)
         {
             return "skipped";
         }
-        let image = successful(
-            self.compose()
-                .env("SR_IMAGE", target)
-                .args(["config", "--images", &self.service])
-                .output(),
-        );
-        if image.as_deref().ok() != Some(target)
-            || self.running_image().as_deref() != Some(expected)
-        {
-            return "skipped";
-        }
-        // Compose accepts a locally cached image ID. Pin the image so a mutable tag
-        // changing between inspect and up cannot change the rollback destination.
-        let result = self
-            .compose()
-            .env("SR_IMAGE", target)
-            .args([
-                "up",
-                "-d",
-                "--no-deps",
-                "--no-build",
-                "--pull",
-                "never",
-                &self.service,
-            ])
-            .output();
-        match result {
-            Ok(output)
-                if output.status.success() && self.running_image().as_deref() == Some(target) =>
-            {
-                "applied"
-            }
+        match self.deployment.apply(expected, target) {
+            Ok(true) if self.deployment.running().as_deref() == Some(target) => "applied",
+            Ok(false) => "skipped",
             _ => "unknown",
         }
     }
@@ -206,8 +143,8 @@ impl Agent {
     }
 
     fn poll(&self, pending_report: &mut Option<String>) -> io::Result<()> {
-        let running = self.running_image();
-        let target = self.target_image();
+        let running = self.deployment.running();
+        let target = self.deployment.target();
         let response = self.post(
             "poll",
             &format!(
@@ -224,8 +161,8 @@ impl Agent {
             return Err(io::Error::other("invalid command response"));
         };
         let id = id.parse::<u64>().map_err(io::Error::other)?;
-        if !image_id(expected) || !image_id(target) || expected == target {
-            return Err(io::Error::other("invalid rollback images"));
+        if !release_id(expected) || !release_id(target) || expected == target {
+            return Err(io::Error::other("invalid rollback release IDs"));
         }
         let outcome = self.rollback(expected, target);
         *pending_report = Some(format!("id={id}&outcome={outcome}"));
@@ -247,14 +184,153 @@ fn successful(result: io::Result<Output>) -> io::Result<String> {
         .to_owned())
 }
 
-fn docker_inspect(args: &[&str]) -> io::Result<String> {
-    successful(
-        Command::new("timeout")
-            .env_remove("SR_AGENT_TOKEN")
-            .args(["5s", "docker"])
-            .args(args)
-            .output(),
-    )
+fn timed(program: impl AsRef<OsStr>, seconds: &str) -> Command {
+    let mut command = Command::new("timeout");
+    command
+        .env_remove("SR_AGENT_TOKEN")
+        .args(["--kill-after=1s", seconds])
+        .arg(program);
+    command
+}
+
+fn inspected(command: &mut Command) -> Option<String> {
+    let value = successful(command.output()).ok()?;
+    release_id(&value).then_some(value)
+}
+
+impl Deployment {
+    fn from_env() -> io::Result<Self> {
+        match env::var("SR_ADAPTER").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("compose") => {
+                Ok(Self::Compose(Compose::from_env()?))
+            }
+            Ok("hook") => {
+                let path = PathBuf::from(required("SR_HOOK")?);
+                if !path.is_absolute() {
+                    return Err(io::Error::other(
+                        "SR_HOOK must be an absolute executable path",
+                    ));
+                }
+                let path = path.canonicalize()?;
+                let metadata = path.metadata()?;
+                if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+                    return Err(io::Error::other("SR_HOOK must be an executable file"));
+                }
+                Ok(Self::Hook(path))
+            }
+            _ => Err(io::Error::other("SR_ADAPTER must be compose or hook")),
+        }
+    }
+
+    fn running(&self) -> Option<String> {
+        match self {
+            Self::Compose(compose) => compose.running(),
+            Self::Hook(path) => inspected(timed(path, "4s").arg("observe")),
+        }
+    }
+
+    fn target(&self) -> Option<String> {
+        match self {
+            Self::Compose(compose) => inspected(timed("docker", "4s").args([
+                "image",
+                "inspect",
+                "--format",
+                "{{.Id}}",
+                &compose.good_image,
+            ])),
+            Self::Hook(path) => inspected(timed(path, "4s").arg("target")),
+        }
+    }
+
+    fn apply(&self, expected: &str, target: &str) -> io::Result<bool> {
+        match self {
+            Self::Compose(compose) => compose.apply(expected, target),
+            Self::Hook(path) => {
+                let output = timed(path, "25s")
+                    .args(["rollback", expected, target])
+                    .output()?;
+                match output.status.code() {
+                    Some(0) => Ok(true),
+                    Some(3) => Ok(false),
+                    _ => Err(io::Error::other("rollback hook did not confirm success")),
+                }
+            }
+        }
+    }
+}
+
+impl Compose {
+    fn from_env() -> io::Result<Self> {
+        let file = PathBuf::from(required("SR_COMPOSE_FILE")?).canonicalize()?;
+        let project = required("SR_PROJECT")?;
+        let service = required("SR_SERVICE")?;
+        let good_image = required("SR_GOOD_IMAGE")?;
+        if !slug(&project)
+            || !slug(&service)
+            || !good_image.as_bytes()[0].is_ascii_alphanumeric()
+            || !good_image
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b":@/._-".contains(&byte))
+        {
+            return Err(io::Error::other("invalid Compose configuration"));
+        }
+        Ok(Self {
+            file,
+            project,
+            service,
+            good_image,
+        })
+    }
+
+    fn command(&self, duration: &str) -> Command {
+        let mut command = timed("docker", duration);
+        command
+            .args(["compose", "--project-name", &self.project, "--file"])
+            .arg(&self.file)
+            .env("SR_IMAGE", &self.good_image)
+            .current_dir(self.file.parent().expect("absolute Compose file"));
+        command
+    }
+
+    fn running(&self) -> Option<String> {
+        let container = successful(
+            self.command("4s")
+                .args(["ps", "--all", "-q", &self.service])
+                .output(),
+        )
+        .ok()?;
+        if !slug(&container) {
+            return None;
+        }
+        inspected(timed("docker", "4s").args(["inspect", "--format", "{{.Image}}", &container]))
+    }
+
+    fn apply(&self, expected: &str, target: &str) -> io::Result<bool> {
+        let image = inspected(self.command("4s").env("SR_IMAGE", target).args([
+            "config",
+            "--images",
+            &self.service,
+        ]));
+        if image.as_deref() != Some(target) || self.running().as_deref() != Some(expected) {
+            return Ok(false);
+        }
+        // Pin the image ID so a mutable local tag cannot change the destination.
+        successful(
+            self.command("25s")
+                .env("SR_IMAGE", target)
+                .args([
+                    "up",
+                    "-d",
+                    "--no-deps",
+                    "--no-build",
+                    "--pull",
+                    "never",
+                    &self.service,
+                ])
+                .output(),
+        )?;
+        Ok(true)
+    }
 }
 
 fn main() -> io::Result<()> {
@@ -275,10 +351,10 @@ mod tests {
 
     #[test]
     fn image_ids_must_be_full_lowercase_digests() {
-        assert!(image_id(&format!("sha256:{}", "ab".repeat(32))));
-        assert!(!image_id("checkout:stable"));
-        assert!(!image_id("sha256:deadbeef"));
-        assert!(!image_id(&format!("sha256:{}", "AC".repeat(32))));
+        assert!(release_id(&format!("sha256:{}", "ab".repeat(32))));
+        assert!(!release_id("checkout:stable"));
+        assert!(!release_id("sha256:deadbeef"));
+        assert!(!release_id(&format!("sha256:{}", "AC".repeat(32))));
     }
 
     #[test]
@@ -286,5 +362,13 @@ mod tests {
         assert!(slug("checkout-worker_1"));
         assert!(!slug("--all"));
         assert!(!slug("container1\ncontainer2"));
+    }
+
+    #[test]
+    fn agent_tokens_accept_url_safe_prefixes() {
+        assert!(agent_token(&format!("-{}", "x".repeat(31))));
+        assert!(agent_token(&"_".repeat(32)));
+        assert!(!agent_token(&"x".repeat(129)));
+        assert!(!agent_token(&format!("{}\n", "x".repeat(32))));
     }
 }

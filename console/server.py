@@ -16,8 +16,10 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-IMAGE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+RELEASE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{32,128}\Z")
+CHAT_READ = {"status", "incident", "help"}
+CHAT_ACTIONS = {"takeover", "resume", "recheck", "rollback"}
 AGENT_TIMEOUT = 15
 CLAIM_TIMEOUT = 75
 STATIC = {
@@ -34,6 +36,25 @@ class NoRedirect(HTTPRedirectHandler):
 
 class Conflict(Exception):
     pass
+
+
+def chat_reply(state, command, action_taken=False):
+    incident = state["incident"]
+    incident_id = incident["id"] if incident else None
+    text = [
+        f"{state['service']}: {state['check']}. Navi is {'online' if state['online'] else 'offline'}.",
+        f"Incident #{incident_id}: {'open' if incident['open'] else 'closed'}. "
+        f"Rollback: {incident['action']}." if incident else "No incident recorded.",
+    ]
+    if state["paused_by"]:
+        text.append(f"Operator in control: {state['paused_by']}.")
+    if command == "incident" and incident:
+        text.extend((f"Running release: {state['running']}", f"Rollback target: {state['target']}"))
+        if state["rollback_ready"]:
+            text.append(f"Rollback confirmation: rollback {incident_id} {state['generation']}")
+    if action_taken:
+        text.insert(0, f"Accepted: {command}.")
+    return dict(text="\n".join(text), incident=incident_id, generation=state["generation"])
 
 
 class ControlPlane:
@@ -106,8 +127,8 @@ class ControlPlane:
     def can_queue(self, state):
         incident = state["incident"]
         return bool(incident and incident["open"] and incident["action"] == "available"
-                    and self.online(state) and IMAGE.fullmatch(state["running"])
-                    and IMAGE.fullmatch(state["target"]) and state["running"] != state["target"]
+                    and self.online(state) and RELEASE.fullmatch(state["running"])
+                    and RELEASE.fullmatch(state["target"]) and state["running"] != state["target"]
                     and state["target"] == state["verified_target"])
 
     def queue(self, connection, state, actor):
@@ -117,7 +138,7 @@ class ControlPlane:
         incident.update(action="queued", expected=state["running"], target=state["target"],
                         requested_at=time.time(), requested_by=actor)
         state["release_at"] = 0
-        self.event(connection, actor, "Rollback queued to the last verified image.")
+        self.event(connection, actor, "Rollback queued to the last verified release.")
 
     def operator(self, actor, action, incident_id=None, generation=None):
         with self.update() as (connection, state):
@@ -165,7 +186,7 @@ class ControlPlane:
                     state["verified_target"] = None
                 state["release_at"] = (
                     now if previous == target == state["verified_target"]
-                    and IMAGE.fullmatch(running) and running != target else 0
+                    and RELEASE.fullmatch(running) and running != target else 0
                 )
                 self.event(connection, "agent", f"Observed release {running} and rollback target {target}.")
             state.update(running=running, target=target, last_seen=now)
@@ -211,7 +232,7 @@ class ControlPlane:
             state["check"] = detail
             if good:
                 state["failures"] = 0
-                if self.online(state) and IMAGE.fullmatch(state["target"]) and state["running"] == state["target"]:
+                if self.online(state) and RELEASE.fullmatch(state["target"]) and state["running"] == state["target"]:
                     state["verified_target"] = state["target"]
                 if incident and incident["open"] and incident["action"] != "claimed":
                     if incident["action"] == "applied" and (
@@ -276,6 +297,46 @@ class Handler(BaseHTTPRequestHandler):
                 return name, account["role"]
         return None
 
+    def send_json(self, status, data):
+        self.send(status, json.dumps(data), "application/json")
+
+    def chat(self, person):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if (self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json"
+                    or not 0 < size <= 512 or self.headers.get("Transfer-Encoding")):
+                raise ValueError
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict) or not isinstance(body.get("command"), str):
+                raise ValueError
+            command = body["command"]
+            if command not in CHAT_READ | CHAT_ACTIONS:
+                raise ValueError
+            keys = {"command", "incident", "generation"} if command == "rollback" else {"command"}
+            if body.keys() != keys or any(type(body[key]) is not int or body[key] < 1
+                                          for key in keys - {"command"}):
+                raise ValueError
+        except (ValueError, TimeoutError):
+            self.send_json(400, {"text": "Invalid chat command. Use help for the command list."})
+            return
+        control = self.server.control
+        if command in CHAT_ACTIONS:
+            if person[1] != "operator":
+                self.send_json(403, {"text": "Operator access required."})
+                return
+            try:
+                control.operator(person[0], command, body.get("incident"), body.get("generation"))
+            except Conflict as error:
+                self.send_json(409, {"text": str(error)})
+                return
+        if command == "help":
+            commands = "status, incident, help"
+            if person[1] == "operator":
+                commands += ", takeover, recheck, rollback <incident> <generation>, resume"
+            self.send_json(200, {"text": "Navi commands: " + commands})
+            return
+        self.send_json(200, chat_reply(control.snapshot(), command, command in CHAT_ACTIONS))
+
     def do_GET(self):
         if self.path in STATIC:
             name, content_type = STATIC[self.path]
@@ -286,18 +347,24 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(401, "Sign in with an access token.")
                 return
             data = dict(self.server.control.snapshot(), user=person[0], role=person[1])
-            self.send(200, json.dumps(data), "application/json")
+            self.send_json(200, data)
         else:
             self.send(404)
 
     def do_POST(self):
         route = self.path
-        if route not in {"/agent/poll", "/agent/result", "/api/action"}:
+        if route not in {"/agent/poll", "/agent/result", "/api/action", "/api/chat"}:
             self.send(404)
             return
         person = self.identity(agent=route.startswith("/agent/"))
         if not person:
-            self.send(401, "Authentication required.")
+            if route == "/api/chat":
+                self.send_json(401, {"text": "Authentication required."})
+            else:
+                self.send(401, "Authentication required.")
+            return
+        if route == "/api/chat":
+            self.chat(person)
             return
         if route == "/api/action" and person[1] != "operator":
             self.send(403, "Operator access required.")
@@ -312,8 +379,8 @@ class Handler(BaseHTTPRequestHandler):
             control = self.server.control
             if route == "/agent/poll":
                 running, target = fields["running"][0], fields["target"][0]
-                if not all(value == "unknown" or IMAGE.fullmatch(value) for value in (running, target)):
-                    raise ValueError("Invalid image ID.")
+                if not all(value == "unknown" or RELEASE.fullmatch(value) for value in (running, target)):
+                    raise ValueError("Invalid release ID.")
                 self.send(200, control.poll_agent(running, target))
             elif route == "/agent/result":
                 outcome = fields["outcome"][0]

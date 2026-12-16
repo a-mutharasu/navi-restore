@@ -54,18 +54,43 @@ class RecoveryTest(unittest.TestCase):
     def incident(self):
         return self.control.snapshot()["incident"]
 
-    def request(self, route, role=None, fields=None):
+    def request(self, route, role=None, fields=None, *, is_json=False):
         handler = object.__new__(server.Handler)
         handler.path = route
         handler.server = SimpleNamespace(control=self.control)
         handler.headers = {"Authorization": "Bearer " + TOKENS[role]} if role else {}
-        payload = urlencode(fields or {}).encode()
+        payload = (json.dumps(fields) if is_json else urlencode(fields or {})).encode()
+        if is_json:
+            handler.headers["Content-Type"] = "application/json"
         handler.headers["Content-Length"] = str(len(payload))
         handler.rfile = io.BytesIO(payload)
         response = []
         handler.send = lambda *args: response.extend(args)
         (handler.do_POST if fields is not None else handler.do_GET)()
         return response
+
+    def test_chat_uses_the_same_operator_policy(self):
+        self.config["auto_rollback"] = False
+        self.fail()
+
+        def chat(role, command, **fields):
+            status, body, _ = self.request(
+                "/api/chat", role, dict(command=command, **fields), is_json=True
+            )
+            return status, json.loads(body)
+
+        self.assertEqual(chat(None, "status")[0], 401)
+        self.assertEqual(chat("agent", "status")[0], 401)
+        self.assertEqual(chat("viewer", "takeover")[0], 403)
+        self.assertEqual(chat("oncall", "shell")[0], 400)
+        _, issue = chat("viewer", "incident")
+        fields = dict(incident=issue["incident"], generation=issue["generation"])
+        self.assertEqual(chat("oncall", "rollback", **fields)[0], 409)
+        self.assertEqual(chat("oncall", "takeover")[0], 200)
+        self.assertEqual(chat("oncall", "rollback", **(fields | {"generation": 1}))[0], 409)
+        self.assertEqual(chat("oncall", "rollback", **fields)[0], 200)
+        self.assertEqual(chat("oncall", "rollback", **fields)[0], 409)
+        self.assertEqual(self.incident()["requested_by"], "oncall")
 
     def test_auto_rollback_is_claimed_once_and_recovery_is_verified(self):
         self.fail()

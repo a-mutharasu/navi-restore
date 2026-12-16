@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install minimum supported Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal --component rustfmt --component clippy
+      - name: Check and build the Rust agent
+        run: |
+          cargo +1.89.0 fmt --check
+          cargo +1.89.0 test --locked --offline
+          cargo +1.89.0 clippy --locked --offline -- -D warnings
+          cargo +1.89.0 build --locked --offline
+      - name: Check the console and chat interface
+        run: |
+          python3 -m unittest discover -s tests
+          node --check console/app.js
+      - name: Verify a custom hook can restore a release
+        run: python3 tests/smoke.py hook
+      - name: Verify a chat operator can recover a Compose release
+        run: python3 tests/smoke.py compose

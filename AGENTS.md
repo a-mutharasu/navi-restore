@@ -1,12 +1,12 @@
 # Navi Restore
 
-Navi Restore monitors one stateless Docker Compose service on a VM, verifies customer-facing recovery, and lets an authorized operator take control from a browser. See [README.md](README.md) for the local demo and two-host configuration.
+Navi Restore monitors one service on a VM, verifies customer-facing recovery, and lets an authorized operator take control from a browser or connected chat. See [README.md](README.md) for the demo and [integration docs](docs/integrations.md) for Compose, custom hooks, and chat.
 
 ## Component boundaries
 
-- The Rust agent [Navi](agent/src/main.rs) observes the service image and executes a predefined Compose rollback pinned to a verified image ID. It polls the console over an outbound connection.
+- The Rust agent [Navi](agent/src/main.rs) observes release IDs and restores verified targets through Compose or a locally configured hook. It polls the console over an outbound connection.
 - [Python console](console/server.py) owns the external probe, recovery policy, authorization, and incident and audit state in SQLite.
-- [Browser console](console/app.js) shows live incident status and operator actions. Enforce permissions in the server on every request.
+- The [browser console](console/app.js) and [chat bridge](integrations/telegram.py) share server-side permission checks and the incident recovery policy.
 - When changing the agent protocol, review both the Rust caller and Python handler. When changing incident or authorization behavior, update the relevant coverage in [tests/test_recovery.py](tests/test_recovery.py).
 
 ## Recovery behavior to preserve
@@ -26,4 +26,4 @@ python3 -m unittest discover -s tests
 node --check console/app.js
 ```
 
-Use the checkout demo for Compose smoke tests. The demo keeps `/health` green while `/checkout-check` fails on the bad release. Report whether the Rust process performed the rollback or whether the test supplied simulated agent messages.
+Build Navi and run `python3 tests/smoke.py hook` or `python3 tests/smoke.py compose` to verify the real Rust process. The Compose demo keeps `/health` green while `/checkout-check` fails on the bad release.
