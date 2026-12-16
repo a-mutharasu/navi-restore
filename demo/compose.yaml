@@ -1,0 +1,6 @@
+services:
+  checkout:
+    image: ${SR_IMAGE:?Set SR_IMAGE for the checkout release}
+    init: true
+    ports:
+      - "${SR_DEMO_BIND:-127.0.0.1}:${SR_DEMO_PORT:-8878}:8080"

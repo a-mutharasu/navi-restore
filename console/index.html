@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Navi Restore</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <strong>Navi Restore</strong>
+    <button id="sign-out" type="button" hidden>Sign out</button>
+  </header>
+  <main>
+    <section id="login">
+      <h1>Sign in to Navi Restore</h1>
+      <form id="login-form">
+        <label for="token">Access token</label>
+        <div class="actions">
+          <input id="token" type="password" autocomplete="off" required>
+          <button class="primary">Sign in</button>
+        </div>
+      </form>
+    </section>
+    <p id="notice" role="status" hidden></p>
+    <div id="console" hidden>
+      <section class="summary" aria-labelledby="service">
+        <div class="heading">
+          <h1 id="service"></h1>
+          <span id="health"></span>
+        </div>
+        <dl>
+          <div><dt>External check</dt><dd id="check"></dd></div>
+          <div><dt>Navi agent</dt><dd id="agent"></dd></div>
+          <div><dt>Running image</dt><dd id="running"></dd></div>
+          <div><dt>Rollback target</dt><dd id="target"></dd></div>
+          <div><dt>Recovery policy</dt><dd id="mode"></dd></div>
+          <div><dt>Rollback status</dt><dd id="rollback-status"></dd></div>
+        </dl>
+        <div id="controls" class="actions" hidden>
+          <button id="takeover" class="primary" type="button">Take control</button>
+          <button id="recheck" type="button">Run health check</button>
+          <button id="rollback" class="danger" type="button">Roll back</button>
+          <button id="resume" type="button">Return control</button>
+        </div>
+      </section>
+      <section class="timeline" aria-labelledby="activity">
+        <h2 id="activity">Incident activity</h2>
+        <ol id="events"></ol>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
