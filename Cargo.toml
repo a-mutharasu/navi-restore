@@ -1,6 +1,9 @@
 [package]
 name = "navi-restore"
 version = "0.1.0"
+authors = ["Mutharasu A <mutharasu.theofficial@gmail.com>"]
+description = "Verified production recovery for Docker Compose on Linux VMs"
+repository = "https://github.com/a-mutharasu/navi-restore"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"

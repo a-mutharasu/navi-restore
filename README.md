@@ -70,6 +70,10 @@ node --check console/app.js
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for change and verification guidance.
 
+## Maintainer
+
+Navi Restore is maintained by [Mutharasu A](https://github.com/a-mutharasu). Send questions or private security reports to [mutharasu.theofficial@gmail.com](mailto:mutharasu.theofficial@gmail.com).
+
 ## License
 
 Navi Restore is licensed under the [Apache License, Version 2.0](LICENSE). Copyright 2026 Mutharasu A.
